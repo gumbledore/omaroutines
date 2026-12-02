@@ -2,11 +2,13 @@
 import json
 import os
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
 CLI = Path(__file__).resolve().parent.parent / "bin" / "omaroutines"
+NOW = int(datetime(2026, 12, 2, 12, tzinfo=timezone.utc).timestamp())  # the default test clock
 
 # Logs argv as a JSON line; behavior comes from files in $STUB_DIR: get.json (hc get output,
 # absent = terminal gone), read.txt (hc read output), run.fail (hc run fails).
@@ -27,6 +29,14 @@ if c == "read" and os.path.exists(f("read.txt")):
 """
 
 
+# gh prints $STUB_DIR/gh.out (the PR url) if present; the notifier logs argv to $STUB_DIR/notify
+GH_STUB = "#!/bin/sh\ncat \"$STUB_DIR/gh.out\" 2>/dev/null\nexit 0\n"
+NOTIFY_STUB = """#!/usr/bin/env python3
+import json, os, sys
+open(os.environ["STUB_DIR"] + "/notify", "a").write(json.dumps(sys.argv[1:]) + "\\n")
+"""
+
+
 def git(d, *a):
     return subprocess.run(["git", "-C", str(d), *a], check=True, capture_output=True, text=True).stdout.strip()
 
@@ -35,7 +45,7 @@ class Env:
     def __init__(self, tmp):
         self.tmp, self.state, self.stub = tmp, tmp / "state", tmp / "stub"
         self.stub.mkdir()
-        for n, body in (("hc", HC_STUB), ("gh", "#!/bin/sh\nexit 0\n")):
+        for n, body in (("hc", HC_STUB), ("gh", GH_STUB), ("omarchy-notification-send", NOTIFY_STUB)):
             (self.stub / n).write_text(body)
             (self.stub / n).chmod(0o755)
         origin = tmp / "origin.git"
@@ -62,9 +72,24 @@ class Env:
                    PATH=f"{self.stub}:{os.environ['PATH']}", OMAROUTINES_NOW=now)
         return subprocess.run([str(CLI), *args], capture_output=True, text=True, env=env)
 
-    def hc_get(self, state="live", status=None, turn=1, exit_code=None):
+    def hc_get(self, state="live", status=None, turn=1, exit_code=None, age=120):
+        """age: seconds the status has held (status_ms); None omits the field like an old hc."""
         s = {"app": "claude-code", "state": status} if status else None
-        (self.stub / "get.json").write_text(json.dumps({"state": state, "status": s, "turn": turn, "exit_code": exit_code}))
+        d = {"state": state, "status": s, "turn": turn, "exit_code": exit_code}
+        if age is not None:
+            d["status_ms"] = (NOW - age) * 1000
+        (self.stub / "get.json").write_text(json.dumps(d))
+
+    def set_runs(self, *runs):
+        self.state.mkdir(exist_ok=True)
+        (self.state / "runs.json").write_text(json.dumps({"version": 1, "nextRunId": 1000, "runs": list(runs)}))
+
+    def notifications(self):
+        p = self.stub / "notify"
+        return [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
+
+    def tasks_file(self):
+        return {t["name"]: t for t in json.loads((self.state / "tasks.json").read_text())["tasks"]}
 
     def calls(self, cmd=None):
         p = self.stub / "log"

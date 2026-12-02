@@ -1,5 +1,5 @@
 [Unit]
-Description=Fire any scheduled Claude Code tasks that have come due
+Description=Settle open routine runs and start any that have come due
 
 [Service]
 Type=oneshot

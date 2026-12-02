@@ -73,6 +73,7 @@ def test_install_from_marketplace_clone_location(tmp_path):
     assert plugin.is_dir() and not plugin.is_symlink()
     assert (home / ".local" / "bin" / "omaroutines").resolve() == plugin / "bin" / "omaroutines"
     assert (home / ".config" / "systemd" / "user" / "omaroutines-sweep.timer").is_symlink()
+    assert not (home / ".config" / "systemd" / "user" / "omaroutines-herdr.service").exists()
 
 
 def test_install_from_elsewhere_links_plugin(tmp_path):
