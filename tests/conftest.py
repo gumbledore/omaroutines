@@ -13,17 +13,32 @@ NOW = int(datetime(2026, 12, 2, 12, tzinfo=timezone.utc).timestamp())  # the def
 # Logs argv as a JSON line; behavior comes from files in $STUB_DIR: get.json (hc get output,
 # absent = terminal gone), read.txt (hc read output), run.fail (hc run fails).
 HC_STUB = """#!/usr/bin/env python3
-import json, os, sys
+import json, os, shutil, sys, time
 d = os.environ["STUB_DIR"]
 open(d + "/log", "a").write(json.dumps(sys.argv[1:]) + "\\n")
+open(d + "/env", "w").write(os.environ.get("GIT_TERMINAL_PROMPT", "") + "|" + os.environ.get("GIT_SSH_COMMAND", ""))
 c = sys.argv[1]
 def f(n): return d + "/" + n
 if c == "run" and os.path.exists(f("run.fail")):
     sys.exit("boom")
+if c == "kill":
+    open(f("killed-" + sys.argv[2]), "w").close()
+    shutil.copy(os.environ["OMAROUTINES_STATE_DIR"] + "/runs.json", f("runs-at-kill.json"))
+if c == "rm" and os.path.exists(f("rm.fail")):
+    sys.exit(1)
 if c == "get":
+    if os.path.exists(f("get.hang")):
+        time.sleep(5)
+    if os.path.exists(f("get.fail")):
+        sys.exit(1)
     if not os.path.exists(f("get.json")):
         sys.exit(3)
-    print(open(f("get.json")).read())
+    j = json.load(open(f("get.json")))
+    if os.path.exists(f("killed-" + sys.argv[2])):
+        j["state"] = "finished"
+    print(json.dumps(j))
+if c == "read" and os.path.exists(f("read.fail")):
+    sys.exit(1)
 if c == "read" and os.path.exists(f("read.txt")):
     print(open(f("read.txt")).read(), end="")
 """
@@ -67,9 +82,9 @@ class Env:
         return {"name": "demo", "prompt": "do it", "cwd": str(self.repo), "schedule": "manual", "model": "opus",
                 "worktree": True, "enabled": True, **kw}
 
-    def run(self, *args, now="2026-12-02T12:00:00"):
+    def run(self, *args, now="2026-12-02T12:00:00", **extra):
         env = dict(os.environ, OMAROUTINES_STATE_DIR=str(self.state), STUB_DIR=str(self.stub), TZ="UTC",
-                   PATH=f"{self.stub}:{os.environ['PATH']}", OMAROUTINES_NOW=now)
+                   PATH=f"{self.stub}:{os.environ['PATH']}", OMAROUTINES_NOW=now, **extra)
         return subprocess.run([str(CLI), *args], capture_output=True, text=True, env=env)
 
     def hc_get(self, state="live", status=None, turn=1, exit_code=None, age=120):
@@ -87,6 +102,9 @@ class Env:
     def notifications(self):
         p = self.stub / "notify"
         return [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
+
+    def schedule(self):
+        return json.loads((self.state / "schedule.json").read_text())
 
     def tasks_file(self):
         return {t["name"]: t for t in json.loads((self.state / "tasks.json").read_text())["tasks"]}

@@ -13,6 +13,8 @@ KEEP_RUNS = 20
 OPEN = ("running", "needs_input")  # runs still being watched
 GONE = dict(terminal=None, worktree_path=None, worktree_branch=None)
 NOTIFY = {"failure": "failed", "needs_input": "needs input", "needs_attention": "needs attention", "skipped": "skipped"}
+TIMEOUT = int(os.environ.get("OMAROUTINES_CMD_TIMEOUT", 60))  # seconds per external command
+ENV = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_SSH_COMMAND": "ssh -oBatchMode=yes"}  # nothing may prompt
 IDLE_SECS = 30  # a done/idle status must hold this long before a run counts as finished
 
 
@@ -21,12 +23,24 @@ def now():
     return int(datetime.fromisoformat(v).timestamp()) if v else int(time.time())
 
 
-def sh(*cmd, cwd=None):
-    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+def sh(*cmd, cwd=None, t=TIMEOUT):
+    try:
+        return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=t, env=ENV)
+    except subprocess.TimeoutExpired:  # a hung command counts as a failed one
+        return subprocess.CompletedProcess(cmd, 124, "", f"timed out after {t}s")
 
 
-def hc(*a):
-    return sh("hc", *a)
+def hc(*a, t=TIMEOUT):
+    return sh("hc", *a, t=t)
+
+
+def tget(name):
+    """(exit code, info) for hc get; exit 3 means the terminal does not exist."""
+    g = hc("get", name, "--json")
+    try:
+        return g.returncode, json.loads(g.stdout)
+    except ValueError:
+        return g.returncode or 1, {}
 
 
 def git(d, *a):
@@ -65,11 +79,12 @@ def jsave(p, d):
     t.replace(p)
 
 
-def load_tasks():
+def load_tasks(write=False):
+    """Read-only callers get the file as is; only write=True commands migrate it."""
     p = S / "tasks.json"
-    with locked():
-        d = jload(p, {"version": 2, "tasks": []})
-        if d.get("version", 1) < 2:  # one-time migration to the trimmed schema
+    d = jload(p, {"version": 2, "tasks": []})
+    if write and d.get("version", 1) < 2:  # one-time migration to the trimmed schema
+        with locked():
             (S / "tasks.json.pre-hc").write_text(p.read_text())
             keys = "name prompt cwd schedule model worktree enabled settings next_due".split()
             d["tasks"] = [{**{k: t[k] for k in keys if k in t}, "timeout": t.get("herdr_timeout") or 60}
@@ -85,6 +100,14 @@ def set_task(name, **f):
         d = jload(p, {})
         next(t for t in d["tasks"] if t["name"] == name).update(f)
         jsave(p, d)
+
+
+def set_sched(name, **f):
+    """Scheduler state (next_due, missed_seen) lives apart from the hand-edited tasks.json."""
+    with locked():
+        d = jload(S / "schedule.json", {})
+        d.setdefault(name, {}).update(f)
+        jsave(S / "schedule.json", d)
 
 
 def next_after(spec, base):
@@ -106,7 +129,8 @@ def retain(runs, task):
             f.unlink()
 
 
-def new_run(task, trigger):
+def new_run(task, trigger, base=None):
+    """Record a run; with a base commit it also names its worktree/branch, before they exist."""
     with locked():
         runs = jload(S / "runs.json", {"version": 1, "nextRunId": 1, "runs": []})
         rid = max([runs["nextRunId"]] + [r["id"] + 1 for r in runs["runs"]])
@@ -115,6 +139,10 @@ def new_run(task, trigger):
                "status": "running", "reason": None, "cwd": task["cwd"], "worktree_path": None,
                "worktree_branch": None, "base_commit": None, "terminal": f"omr-{rid}",
                "deadline": t + task.get("timeout", 60) * 60}
+        if base:
+            leaf = f"{task['name']}-{datetime.fromtimestamp(t).strftime('%Y%m%d-%H%M%S')}-{rid}"
+            run.update(worktree_path=f"{task['cwd']}/.worktrees/{leaf}", worktree_branch=f"omaroutines/{leaf}",
+                       base_commit=base)
         runs["nextRunId"] = rid + 1
         runs["runs"].append(run)
         jsave(S / "runs.json", runs)
@@ -128,6 +156,8 @@ def patch(run, **f):
     with locked():
         runs = jload(S / "runs.json", {"runs": []})
         cur = next(r for r in runs["runs"] if r["id"] == run["id"])
+        if f.get("status", cur["status"]) != cur["status"]:
+            f["notified"] = False  # a new status earns a new notification
         cur.update(f)
         if cur["end"]:
             retain(runs, cur["task"])
@@ -139,17 +169,18 @@ def patch(run, **f):
 # ---- runner ----
 def launch(task, trigger):
     """Create worktree+branch, record the run, then start Claude in a labeled hc terminal."""
-    run = new_run(task, trigger)
-    rid, wd = run["id"], task["cwd"]
+    base = None
     if task.get("worktree"):
-        stamp = datetime.fromtimestamp(run["start"]).strftime("%Y%m%d-%H%M%S")
-        leaf = f"{task['name']}-{stamp}-{rid}"
-        wd = f"{task['cwd']}/.worktrees/{leaf}"
-        base = git(task["cwd"], "rev-parse", "HEAD")
-        add = git(task["cwd"], "worktree", "add", "-b", f"omaroutines/{leaf}", wd) if base.returncode == 0 else base
+        b = git(task["cwd"], "rev-parse", "HEAD")
+        if b.returncode:
+            return patch(new_run(task, trigger), status="failure", reason="worktree: " + b.stderr.strip())
+        base = b.stdout.strip()
+    run = new_run(task, trigger, base)  # names are on record before git creates anything
+    rid, wd = run["id"], run["worktree_path"] or task["cwd"]
+    if base:
+        add = git(task["cwd"], "worktree", "add", "-b", run["worktree_branch"], wd)
         if add.returncode:
             return patch(run, status="failure", reason="worktree: " + add.stderr.strip())
-        patch(run, worktree_path=wd, worktree_branch=f"omaroutines/{leaf}", base_commit=base.stdout.strip())
     claude = ["claude", "--permission-mode", "auto"]
     if task.get("model"):
         claude += ["--model", task["model"]]
@@ -165,15 +196,22 @@ def launch(task, trigger):
 
 
 def unsaved(run):
-    """True when the worktree holds work that exists nowhere else."""
-    wt = run.get("worktree_path")
-    if not wt or not Path(wt).is_dir():
+    """True when work exists nowhere else: a dirty worktree, or a branch tip that is neither the base
+    commit nor on origin. The branch is checked even when the folder is gone; unknown counts as unsaved."""
+    wt, br = run.get("worktree_path"), run.get("worktree_branch")
+    if wt and Path(wt).is_dir():
+        s = git(wt, "status", "--porcelain")
+        if s.returncode or s.stdout.strip():
+            return True
+    if not br:
         return False
-    head = git(wt, "rev-parse", "HEAD").stdout.strip()
-    dirty = git(wt, "status", "--porcelain").stdout.strip()
+    tip = git(run["cwd"], "rev-parse", "--verify", "-q", f"refs/heads/{br}")
+    if tip.returncode:
+        return tip.returncode != 1  # 1 = no such branch; anything else (a timeout) is unknown
+    tip = tip.stdout.strip()
     # shortcut: remote check assumes a same-named branch on origin, upgrade if agents push elsewhere
-    remote = git(wt, "ls-remote", "origin", f"refs/heads/{run['worktree_branch']}").stdout.split()[:1]
-    return bool(dirty) or not (head == run["base_commit"] or remote == [head])
+    remote = git(run["cwd"], "ls-remote", "origin", f"refs/heads/{br}")
+    return tip != run["base_commit"] and (remote.returncode != 0 or remote.stdout.split()[:1] != [tip])
 
 
 def save_log(run):
@@ -185,12 +223,21 @@ def save_log(run):
 
 
 def cleanup(run):
-    if run.get("terminal"):
-        hc("kill", run["terminal"])
-        hc("rm", run["terminal"])
-    if run.get("worktree_path"):
+    """Remove terminal (once it has stopped) and worktree/branch; returns the run fields left over."""
+    left = dict(GONE)
+    if term := run.get("terminal"):
+        hc("kill", term)
+        for _ in range(10):  # rm of a live terminal fails
+            rc, t = tget(term)
+            if rc == 3 or t.get("state") == "finished":
+                break
+            time.sleep(1)
+        if hc("rm", term).returncode and tget(term)[0] != 3:
+            left["terminal"] = term  # keep the name so a later dismiss can retry
+    if run.get("worktree_path"):  # a path or branch that never got created just fails quietly
         git(run["cwd"], "worktree", "remove", "--force", run["worktree_path"])
         git(run["cwd"], "branch", "-D", run["worktree_branch"])
+    return left
 
 
 def finish_ok(run):
@@ -203,36 +250,38 @@ def finish_ok(run):
     if run.get("worktree_path"):  # look the PR up while the branch still exists
         g = sh("gh", "pr", "view", run["worktree_branch"], "--json", "url", "--jq", ".url", cwd=run["worktree_path"])
         pr = (g.stdout.strip() or None) if g.returncode == 0 else None
-    cleanup(run)
-    return patch(run, status="success", pr_url=pr, **GONE)
+    patch(run, status="success", pr_url=pr)  # recorded first: a crash mid-cleanup leaves a run dismiss can finish
+    return patch(run, **cleanup(run))
 
 
 def settle(run):
     """One-shot, idempotent: inspect the terminal and record/finalize the outcome."""
     if run["status"] not in OPEN or "deadline" not in run or run.get("dismissed"):  # old-shape: never touched
         return run
-    g = hc("get", run["terminal"], "--json")
-    if g.returncode:
+    rc, t = tget(run["terminal"])
+    if rc == 3:
         return patch(run, status="failure", reason="terminal gone")
-    t = json.loads(g.stdout)
+    if rc:  # any other hc error: leave the run for the next sweep
+        return run
     st = (t.get("status") or {}).get("state")
     if t["state"] == "finished":
         return patch(run, status="failure", reason=f"exited ({t.get('exit_code')})")
     if st == "error":
         return patch(run, status="failure", reason="agent error")
     if st == "blocked":
-        return patch(run, status="needs_input", idle_seen=False) if run["status"] != "needs_input" else run
+        return patch(run, status="needs_input") if run["status"] != "needs_input" else run
     # turn 0 is the launch race; a momentary idle mid-run must not finalize (finishing kills the terminal)
     idle = st in ("done", "idle") and t.get("turn", 0) >= 1
     ms = t.get("status_ms")
-    if idle and (now() - ms / 1000 >= IDLE_SECS if ms else run.get("idle_seen")):
+    if idle and ms and now() - ms / 1000 >= IDLE_SECS:
         return finish_ok(run)
+    if run["status"] != "running":  # answered after a block: restart the clock
+        b = run.get("budget") or run["deadline"] - run["start"]
+        return patch(run, status="running", budget=b, deadline=now() + b)
     if now() > run["deadline"]:
-        return patch(run, status="failure", reason="timeout")
-    f = {"status": "running"} if run["status"] != "running" else {}
-    if not ms and idle != bool(run.get("idle_seen")):  # no status_ms: require two consecutive sightings
-        f["idle_seen"] = idle
-    return patch(run, **f) if f else run
+        patch(run, status="failure", reason="timeout")
+        hc("interrupt", run["terminal"])  # stop the agent, keep its tab
+    return run
 
 
 def find_run(rid):
@@ -261,16 +310,17 @@ def notify_pending():
 
 
 def trigger(a):
-    task = next((t for t in load_tasks() if t["name"] == a.task), None)
+    task = next((t for t in load_tasks(True) if t["name"] == a.task), None)
     if not task:
         sys.exit(f"omaroutines: no task {a.task!r}")
     run = launch(task, "manual")
-    while a.wait and run["status"] == "running":
-        hc("wait", run["terminal"], "--timeout", str(min(60, max(1, run["deadline"] - now()))))
+    while a.wait and run["status"] == "running" and now() < run["deadline"] + 60:  # bounded if hc keeps erroring
+        hc("wait", run["terminal"], "--timeout", str(min(60, max(1, run["deadline"] - now()))), t=TIMEOUT + 60)
         time.sleep(1)
         with sweeping(block=True):
             run = settle(find_run(run["id"]))
-    notify_pending()
+    with sweeping(block=True):
+        notify_pending()
     return report(run)
 
 
@@ -281,13 +331,14 @@ def sweep(a):
             return 0
         for r in jload(S / "runs.json", {"runs": []})["runs"]:
             settle(r)
-        t = now()
-        for task in load_tasks():
+        t, sc = now(), jload(S / "schedule.json", {})
+        for task in load_tasks(True):
             if not task.get("enabled", True) or task["schedule"] == "manual":
                 continue
-            nd, name = task.get("next_due"), task["name"]
+            name, s = task["name"], sc.get(task["name"], {})
+            nd = s.get("next_due", task.get("next_due"))  # tasks.json value seeds first use
             if nd is None:  # first sight: schedule from now, never fire immediately
-                set_task(name, next_due=next_after(task["schedule"], t))
+                set_sched(name, next_due=next_after(task["schedule"], t))
                 continue
             if t < nd:
                 continue
@@ -295,17 +346,17 @@ def sweep(a):
             if late <= 90:
                 trig = "scheduled"
             elif late >= 86400:
-                set_task(name, next_due=next_after(task["schedule"], t), missed_seen=None)
+                set_sched(name, next_due=next_after(task["schedule"], t), missed_seen=None)
                 patch(new_run(task, "missed"), status="skipped", reason="missed by more than 24 h", terminal=None)
                 continue
             else:  # asleep or off: fire once, 60 s after the first sweep that saw the miss
-                seen = task.get("missed_seen")
+                seen = s.get("missed_seen")
                 if seen is None:
-                    set_task(name, missed_seen=t)
+                    set_sched(name, missed_seen=t)
                 if seen is None or t - seen < 60:
                     continue
                 trig = "missed"
-            set_task(name, next_due=next_after(task["schedule"], t), missed_seen=None)
+            set_sched(name, next_due=next_after(task["schedule"], t), missed_seen=None)
             launch(task, trig)
         notify_pending()
     return 0
@@ -319,10 +370,9 @@ def dismiss(a):
         sys.exit(f"omaroutines: run {a.run} is still running; use --force")
     if unsaved(run) and not a.force:
         sys.exit(f"omaroutines: {run['worktree_path']} has unpushed or uncommitted work; use --force")
-    if run.get("terminal"):
-        save_log(run)
-    cleanup(run)
-    f = dict(GONE, dismissed=True, end=run["end"] or now())
+    if run.get("terminal") and tget(run["terminal"])[0] != 3 and not save_log(run) and not a.force:
+        sys.exit(f"omaroutines: could not save the transcript of run {a.run}; use --force")
+    f = dict(cleanup(run), dismissed=True, end=run["end"] or now())
     if run["status"] in OPEN:
         f.update(status="failure", reason="dismissed while open")
     patch(run, **f)
@@ -330,13 +380,14 @@ def dismiss(a):
 
 
 def set_enabled(a):
-    task = next((t for t in load_tasks() if t["name"] == a.task), None)
+    task = next((t for t in load_tasks(True) if t["name"] == a.task), None)
     if not task:
         sys.exit(f"omaroutines: no task {a.task!r}")
-    f = {"enabled": a.cmd == "enable", "missed_seen": None}
-    if f["enabled"] and task["schedule"] != "manual":  # a stale next_due would read as a missed run
+    f = {"missed_seen": None}
+    if a.cmd == "enable" and task["schedule"] != "manual":  # a stale next_due would read as a missed run
         f["next_due"] = next_after(task["schedule"], now())
-    set_task(a.task, **f)
+    set_task(a.task, enabled=a.cmd == "enable")
+    set_sched(a.task, **f)
     return 0
 
 
@@ -345,11 +396,11 @@ def all_runs():
 
 
 def list_tasks(a):
-    runs = all_runs()
+    runs, sc = all_runs(), jload(S / "schedule.json", {})
     out = []
     for t in load_tasks():
         last = next((r for r in runs if r["task"] == t["name"]), None)
-        out.append({"name": t["name"], "schedule": t["schedule"], "next_due": t.get("next_due"),
+        out.append({"name": t["name"], "schedule": t["schedule"], "next_due": sc.get(t["name"], {}).get("next_due", t.get("next_due")),
                     "enabled": t.get("enabled", True), "model": t.get("model"), "cwd": t["cwd"],
                     "last": last and {k: last.get(k) for k in ("id", "status", "end")}})
     print(json.dumps(out, indent=2))
@@ -402,7 +453,7 @@ def main():
         ("--limit", dict(type=int, default=20)))
     cmd("log", show_log, "print a run's transcript", ("run", dict(type=int)))
     a = p.parse_args()
-    if a.cmd == "settle":
+    if a.cmd in ("settle", "dismiss"):
         with sweeping(block=True):
             sys.exit(a.fn(a))
     sys.exit(a.fn(a))

@@ -19,7 +19,7 @@ def test_due_enabled_starts_and_next_due_advances_to_future(env):
     env.tasks(due(env))
     assert env.run("sweep").returncode == 0
     assert env.runs()[-1]["trigger"] == "scheduled" and len(env.calls("run")) == 1
-    assert env.tasks_file()["demo"]["next_due"] == NOW + 86400
+    assert env.schedule()["demo"]["next_due"] == NOW + 86400
     env.run("sweep")  # same minute again: nothing new
     assert len(env.calls("run")) == 1
 
@@ -33,7 +33,7 @@ def test_not_due_disabled_and_manual_do_not_start(env):
 def test_task_without_next_due_is_scheduled_not_fired(env):
     env.tasks(env.task(schedule=DUE, worktree=False))
     env.run("sweep")
-    assert not env.calls("run") and env.tasks_file()["demo"]["next_due"] == NOW + 86400
+    assert not env.calls("run") and env.schedule()["demo"]["next_due"] == NOW + 86400
 
 
 def test_several_due_tasks_start_in_one_sweep(env):
@@ -45,12 +45,12 @@ def test_several_due_tasks_start_in_one_sweep(env):
 def test_missed_run_waits_60s_then_fires_once(env):
     env.tasks(due(env, delta=-3 * 3600))  # slept through three hours of fires
     env.run("sweep")  # first sight: only recorded
-    assert not env.calls("run") and env.tasks_file()["demo"]["missed_seen"] == NOW
+    assert not env.calls("run") and env.schedule()["demo"]["missed_seen"] == NOW
     env.run("sweep", now=AT(seconds=30))
     assert not env.calls("run")
     env.run("sweep", now=AT(seconds=60))
     assert [r["trigger"] for r in env.runs()] == ["missed"] and len(env.calls("run")) == 1
-    t = env.tasks_file()["demo"]
+    t = env.schedule()["demo"]
     assert t["next_due"] == NOW + 86400 and t["missed_seen"] is None
     env.run("sweep", now=AT(seconds=120))
     assert len(env.calls("run")) == 1
@@ -62,7 +62,7 @@ def test_miss_over_24h_is_skipped_recorded_and_notified(env):
     assert not env.calls("run")
     (run,) = env.runs()
     assert run["status"] == "skipped" and "24 h" in run["reason"] and run["end"] == NOW
-    assert env.tasks_file()["demo"]["next_due"] == NOW + 86400
+    assert env.schedule()["demo"]["next_due"] == NOW + 86400
     (n,) = env.notifications()
     assert "skipped" in n[2] and "--exec" not in n  # no terminal to focus
     env.run("sweep")
@@ -99,14 +99,13 @@ def test_momentary_idle_does_not_finalize(env):
     assert env.runs()[-1]["status"] == "success" and env.calls("kill")
 
 
-def test_idle_without_status_ms_needs_two_sightings(env):
+def test_idle_without_status_ms_never_finishes(env):
     env.tasks(env.task(worktree=False))
     env.run("trigger", "demo")
     env.hc_get(status="done", age=None)
-    env.run("sweep")
+    for _ in range(3):
+        env.run("sweep")
     assert env.runs()[-1]["status"] == "running" and not env.calls("kill")
-    env.run("sweep")
-    assert env.runs()[-1]["status"] == "success"
 
 
 def test_sweep_exits_quietly_when_locked(env):

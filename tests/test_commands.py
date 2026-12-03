@@ -103,8 +103,9 @@ def test_dismiss_force_discards_work_and_refuses_running_without_it(env):
     d = env.runs()[-1]
     assert d["dismissed"] and d["status"] == "failure" and d["end"] == NOW
     assert not (env.repo / ".worktrees" / "demo-20261202-120000-1").exists()
+    n = len(env.calls("get"))
     env.run("sweep")  # a dismissed open run is not settled again
-    assert not env.calls("get")
+    assert len(env.calls("get")) == n
 
 
 def test_dismiss_skipped_run(env):
@@ -117,8 +118,8 @@ def test_dismiss_skipped_run(env):
 def test_enable_disable_and_list_json(env):
     env.tasks(env.task(schedule="*-*-* 15:00:00", enabled=False, next_due=5), env.task(name="man"))
     assert env.run("enable", "demo").returncode == 0
-    t = env.tasks_file()["demo"]
-    assert t["enabled"] is True and t["next_due"] == NOW + 3 * 3600  # stale next_due recomputed
+    assert env.tasks_file()["demo"]["enabled"] is True and env.tasks_file()["demo"]["next_due"] == 5
+    assert env.schedule()["demo"]["next_due"] == NOW + 3 * 3600  # stale next_due recomputed
     env.set_runs({"id": 9, "task": "demo", "status": "success", "end": 77, "start": 70})
     out = {t["name"]: t for t in json.loads(env.run("list", "--json").stdout)}
     assert out["demo"] == {"name": "demo", "schedule": "*-*-* 15:00:00", "next_due": NOW + 3 * 3600, "enabled": True,
