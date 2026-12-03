@@ -1,227 +1,133 @@
-"""Tests for tickets 04+05 (sweep + backlog), driven through
-`omaroutines sweep` / `backlog run|skip` against a frozen clock
-(OMAROUTINES_NOW) and a fake notifier (tests/conftest.py's fake_notify_bin).
-
-Fixture clock: task added at T = Fri 2026-08-28 21:00:00 UTC with schedule
-"*-*-* *:00/15:00" (every 15 min) gets next_due = T+900 (21:15:00). The
-occurrence after that is T+1800 (21:30:00) -- verified independently via
-`systemd-analyze calendar --iterations=1 --base-time=@<epoch>`.
-"""
-
+import fcntl
 import json
-import time
+from datetime import datetime, timedelta, timezone
 
-T = 1787950800  # Fri 2026-08-28 21:00:00 UTC
-SCHEDULE = "*-*-* *:00/15:00"
+from conftest import NOW
 
-
-def tasks_json(state_home):
-    return json.loads((state_home / "omaroutines" / "tasks.json").read_text())
+DUE = "*-*-* 12:00:00"  # fires daily at the default test clock
 
 
-def task_by_name(state_home, name):
-    for t in tasks_json(state_home)["tasks"]:
-        if t["name"] == name:
-            return t
-    return None
+def AT(**kw):
+    return (datetime(2026, 12, 2, 12, tzinfo=timezone.utc) + timedelta(**kw)).strftime("%Y-%m-%dT%H:%M:%S")
 
 
-def runs_for(state_home, task):
-    runs = json.loads((state_home / "omaroutines" / "runs.json").read_text())["runs"]
-    return [r for r in runs if r["task"] == task]
+def due(env, name="demo", delta=0, **kw):
+    return env.task(name=name, schedule=DUE, next_due=NOW + delta, worktree=False, **kw)
 
 
-def add_task(cli, name, cwd, now=T, **opts):
-    args = ["add", name, "--prompt", "do the thing", "--cwd", str(cwd)]
-    for k, v in opts.items():
-        args += [f"--{k.replace('_', '-')}", str(v)]
-    r = cli(*args, env_overrides={"OMAROUTINES_NOW": str(now)})
-    assert r.returncode == 0, r.stderr
-    return r
+def test_due_enabled_starts_and_next_due_advances_to_future(env):
+    env.tasks(due(env))
+    assert env.run("sweep").returncode == 0
+    assert env.runs()[-1]["trigger"] == "scheduled" and len(env.calls("run")) == 1
+    assert env.schedule()["demo"]["next_due"] == NOW + 86400
+    env.run("sweep")  # same minute again: nothing new
+    assert len(env.calls("run")) == 1
 
 
-def sweep(cli, now, **env):
-    env_overrides = {"OMAROUTINES_NOW": str(now)}
-    env_overrides.update(env)
-    return cli("sweep", env_overrides=env_overrides)
+def test_not_due_disabled_and_manual_do_not_start(env):
+    env.tasks(due(env, "later", delta=3600), due(env, "off", enabled=False), env.task(name="man", worktree=False))
+    env.run("sweep")
+    assert not env.calls("run")
 
 
-def notify_calls(notify_log):
-    if not notify_log.exists() or not notify_log.read_text().strip():
-        return []
-    return [c for c in notify_log.read_text().split("---\n") if c.strip()]
+def test_task_without_next_due_is_scheduled_not_fired(env):
+    env.tasks(env.task(schedule=DUE, worktree=False))
+    env.run("sweep")
+    assert not env.calls("run") and env.schedule()["demo"]["next_due"] == NOW + 86400
 
 
-# --- single miss ----------------------------------------------------------
+def test_several_due_tasks_start_in_one_sweep(env):
+    env.tasks(due(env, "a"), due(env, "b"), due(env, "c"))
+    env.run("sweep")
+    assert sorted(c[c.index("--name") + 1] for c in env.calls("run")) == ["omr-1", "omr-2", "omr-3"]
 
 
-def test_single_miss_fires_silently(cli, state_home, cwd_dir, notify_log):
-    add_task(cli, "t1", cwd_dir, schedule=SCHEDULE, worktree="false")
-    r = sweep(cli, T + 16 * 60, OMAROUTINES_SWEEP_WAIT="1")
-    assert r.returncode == 0, r.stderr
-    assert "t1: fired" in r.stdout
-
-    runs = runs_for(state_home, "t1")
-    assert len(runs) == 1
-    assert runs[0]["trigger"] == "scheduled"
-
-    task = task_by_name(state_home, "t1")
-    assert task["backlog_since"] is None
-    assert task["next_due"] > T + 16 * 60
-
-    assert notify_calls(notify_log) == []
+def test_missed_run_waits_60s_then_fires_once(env):
+    env.tasks(due(env, delta=-3 * 3600))  # slept through three hours of fires
+    env.run("sweep")  # first sight: only recorded
+    assert not env.calls("run") and env.schedule()["demo"]["missed_seen"] == NOW
+    env.run("sweep", now=AT(seconds=30))
+    assert not env.calls("run")
+    env.run("sweep", now=AT(seconds=60))
+    assert [r["trigger"] for r in env.runs()] == ["missed"] and len(env.calls("run")) == 1
+    t = env.schedule()["demo"]
+    assert t["next_due"] == NOW + 86400 and t["missed_seen"] is None
+    env.run("sweep", now=AT(seconds=120))
+    assert len(env.calls("run")) == 1
 
 
-def test_late_single_miss_is_labeled_missed(cli, state_home, cwd_dir, notify_log):
-    add_task(cli, "t1", cwd_dir, schedule=SCHEDULE, worktree="false")
-    # next_due T+900; woke at T+1500, before the following occurrence
-    r = sweep(cli, T + 1500, OMAROUTINES_SWEEP_WAIT="1", OMAROUTINES_RESUME_DELAY="0")
-    assert r.returncode == 0, r.stderr
-    assert "t1: fired (missed)" in r.stdout
-    assert runs_for(state_home, "t1")[0]["trigger"] == "missed"
-    assert notify_calls(notify_log) == []
+def test_miss_over_24h_is_skipped_recorded_and_notified(env):
+    env.tasks(due(env, delta=-90000))
+    env.run("sweep")
+    assert not env.calls("run")
+    (run,) = env.runs()
+    assert run["status"] == "skipped" and "24 h" in run["reason"] and run["end"] == NOW
+    assert env.schedule()["demo"]["next_due"] == NOW + 86400
+    (n,) = env.notifications()
+    assert "skipped" in n[2] and "--exec" not in n  # no terminal to focus
+    env.run("sweep")
+    assert len(env.notifications()) == 1
 
 
-def test_future_next_due_not_fired(cli, state_home, cwd_dir, notify_log):
-    add_task(cli, "t1", cwd_dir, schedule=SCHEDULE, worktree="false")
-    r = sweep(cli, T)  # next_due is T+900, still in the future
-    assert r.returncode == 0, r.stderr
-    assert r.stdout == ""
-    assert runs_for(state_home, "t1") == []
+def test_sweep_reconciles_gone_terminal_and_settles_finished_blocked(env):
+    env.tasks(env.task(name="a", worktree=False), env.task(name="b", worktree=False))
+    env.run("trigger", "a")
+    env.run("trigger", "b")
+    env.hc_get(status="blocked")
+    env.run("sweep")
+    assert [r["status"] for r in env.runs()] == ["needs_input", "needs_input"]
+    env.hc_get(status="done")  # both finished since being blocked
+    (env.stub / "read.txt").write_text("out\n")
+    env.run("sweep")
+    assert [r["status"] for r in env.runs()] == ["success", "success"]
+    env.run("trigger", "a")
+    (env.stub / "get.json").unlink()
+    env.run("sweep")
+    r = env.runs()[-1]
+    assert r["status"] == "failure" and r["reason"] == "terminal gone" and r["terminal"] == "omr-3"
 
 
-def test_disabled_and_manual_never_fire(cli, state_home, cwd_dir):
-    add_task(cli, "t1", cwd_dir, schedule=SCHEDULE, worktree="false")
-    cli("disable", "t1")
-    add_task(cli, "t2", cwd_dir, schedule="manual", worktree="false")
-
-    r = sweep(cli, T + 16 * 60)
-    assert r.returncode == 0, r.stderr
-    assert runs_for(state_home, "t1") == []
-    assert runs_for(state_home, "t2") == []
-    assert task_by_name(state_home, "t1")["next_due"] == T + 900  # untouched
-
-
-# --- multi-miss backlog -----------------------------------------------------
+def test_momentary_idle_does_not_finalize(env):
+    env.tasks(env.task())
+    env.run("trigger", "demo")
+    env.hc_get(status="idle", age=5)  # idle for 5 s: the agent may be between turns
+    env.run("sweep")
+    assert env.runs()[-1]["status"] == "running" and not env.calls("kill")
+    assert (env.repo / ".worktrees").is_dir()
+    env.hc_get(status="idle", age=31)
+    env.run("sweep")
+    assert env.runs()[-1]["status"] == "success" and env.calls("kill")
 
 
-def test_multi_miss_creates_backlog_notification(cli, state_home, cwd_dir, notify_log):
-    add_task(cli, "t1", cwd_dir, schedule=SCHEDULE, worktree="false")
-    r = sweep(cli, T + 46 * 60)
-    assert r.returncode == 0, r.stderr
-    assert "t1: backlog pending (notified)" in r.stdout
-
-    assert runs_for(state_home, "t1") == []
-    task = task_by_name(state_home, "t1")
-    assert task["backlog_since"] == T + 46 * 60
-
-    calls = notify_calls(notify_log)
-    assert len(calls) == 1
-    assert "t1" in calls[0]
-    assert "backlog\nrun\nt1" in calls[0]
+def test_idle_without_status_ms_never_finishes(env):
+    env.tasks(env.task(worktree=False))
+    env.run("trigger", "demo")
+    env.hc_get(status="done", age=None)
+    for _ in range(3):
+        env.run("sweep")
+    assert env.runs()[-1]["status"] == "running" and not env.calls("kill")
 
 
-def test_backlog_pending_no_renotify(cli, state_home, cwd_dir, notify_log):
-    add_task(cli, "t1", cwd_dir, schedule=SCHEDULE, worktree="false")
-    sweep(cli, T + 46 * 60)
-    r = sweep(cli, T + 47 * 60)
-    assert r.returncode == 0, r.stderr
-    assert r.stdout == ""
-    assert runs_for(state_home, "t1") == []
-    assert len(notify_calls(notify_log)) == 1
+def test_sweep_exits_quietly_when_locked(env):
+    env.tasks(due(env))
+    env.state.mkdir(exist_ok=True)
+    with open(env.state / ".sweep.lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        r = env.run("sweep")
+    assert r.returncode == 0 and not env.calls("run")
 
 
-def test_backlog_timeout_resolves_skip(cli, state_home, cwd_dir, notify_log):
-    add_task(cli, "t1", cwd_dir, schedule=SCHEDULE, worktree="false")
-    sweep(cli, T + 46 * 60, OMAROUTINES_BACKLOG_TIMEOUT="60")
-    r = sweep(cli, T + 47 * 60, OMAROUTINES_BACKLOG_TIMEOUT="60")
-    assert r.returncode == 0, r.stderr
-    assert "t1: backlog skipped (no response)" in r.stdout
-
-    runs = runs_for(state_home, "t1")
-    assert len(runs) == 1
-    assert runs[0]["trigger"] == "missed" and runs[0]["status"] == "skipped"
-    assert runs[0]["reason"] == "backlog_timeout" and runs[0]["exit_code"] is None
-    assert runs[0]["start"] == runs[0]["end"] == T + 47 * 60
-    task = task_by_name(state_home, "t1")
-    assert task["backlog_since"] is None
-    assert task["next_due"] > T + 47 * 60
-    assert len(notify_calls(notify_log)) == 1  # still just the original
-
-
-# --- backlog run/skip commands ----------------------------------------------
-
-
-def test_backlog_run_fires_once_in_foreground(cli, state_home, cwd_dir):
-    add_task(cli, "t1", cwd_dir, schedule=SCHEDULE, worktree="false")
-    sweep(cli, T + 46 * 60)
-
-    r = cli("backlog", "run", "t1", env_overrides={"OMAROUTINES_NOW": str(T + 46 * 60)})
-    assert r.returncode == 0, r.stderr
-    assert "run 1: success" in r.stdout
-
-    runs = runs_for(state_home, "t1")
-    assert len(runs) == 1
-    assert runs[0]["trigger"] == "backlog-catchup"
-
-    task = task_by_name(state_home, "t1")
-    assert task["backlog_since"] is None
-    assert task["next_due"] > T + 46 * 60
-
-
-def test_backlog_skip_command(cli, state_home, cwd_dir):
-    add_task(cli, "t1", cwd_dir, schedule=SCHEDULE, worktree="false")
-    sweep(cli, T + 46 * 60)
-
-    r = cli("backlog", "skip", "t1", env_overrides={"OMAROUTINES_NOW": str(T + 46 * 60)})
-    assert r.returncode == 0, r.stderr
-    assert "t1: backlog skipped" in r.stdout
-
-    assert runs_for(state_home, "t1") == []
-    task = task_by_name(state_home, "t1")
-    assert task["backlog_since"] is None
-    assert task["next_due"] > T + 46 * 60
-
-
-def test_backlog_unknown_task_fails(cli, state_home):
-    r = cli("backlog", "run", "nosuch")
-    assert r.returncode == 1
-
-
-def test_backlog_bad_verb_fails(cli, state_home, cwd_dir):
-    add_task(cli, "t1", cwd_dir, schedule=SCHEDULE, worktree="false")
-    r = cli("backlog", "frobnicate", "t1")
-    assert r.returncode == 1
-
-
-# --- non-blocking sweep -------------------------------------------------------
-
-
-def test_sweep_wait_produces_completed_run(cli, state_home, cwd_dir):
-    add_task(cli, "t1", cwd_dir, schedule=SCHEDULE, worktree="false")
-    r = sweep(cli, T + 16 * 60, OMAROUTINES_SWEEP_WAIT="1")
-    assert r.returncode == 0, r.stderr
-
-    runs = runs_for(state_home, "t1")
-    assert len(runs) == 1
-    assert runs[0]["status"] == "success"
-    assert runs[0]["session_id"]
-
-
-def test_sweep_without_wait_returns_promptly(cli, state_home, cwd_dir):
-    add_task(cli, "t1", cwd_dir, schedule=SCHEDULE, worktree="false")
-
-    start = time.monotonic()
-    r = sweep(cli, T + 16 * 60, FAKE_CLAUDE_SLEEP="3")
-    elapsed = time.monotonic() - start
-    assert r.returncode == 0, r.stderr
-    assert elapsed < 5, f"sweep blocked for {elapsed}s"
-
-    deadline = time.monotonic() + 10
-    runs = []
-    while time.monotonic() < deadline:
-        runs = runs_for(state_home, "t1")
-        if runs and runs[0]["status"] != "running":
-            break
-        time.sleep(0.2)
-    assert runs and runs[0]["status"] == "success"
+def test_old_shape_runs_are_never_touched(env):
+    old_running = {"id": 5, "task": "demo", "trigger": "manual", "start": 1, "end": None, "status": "running",
+                   "pane_id": "t1", "worktree_path": "/gone", "worktree_branch": "b", "backend": "herdr"}
+    old_failed = {"id": 6, "task": "demo", "trigger": "manual", "start": 1, "end": 9, "status": "failure",
+                  "reason": "x", "pane_id": None}
+    env.tasks(env.task(worktree=False))
+    env.set_runs(old_running, old_failed)
+    assert env.run("sweep").returncode == 0
+    assert not env.calls() and not env.notifications()
+    assert env.runs() == [old_running, old_failed]
+    assert env.run("dismiss", "5").returncode == 1
+    assert env.run("list", "--json").returncode == 0
+    assert json.loads(env.run("runs", "--json").stdout)[0]["id"] == 6
+    assert not env.calls()

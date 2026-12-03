@@ -1,180 +1,463 @@
-#!/bin/bash
-#
-# omaroutines - schedule unattended Claude Code runs.
-#
-# This script is the ONLY writer of tasks.json and runs.json. The sweep timer
-# and any overlay shell out to it so locking lives in exactly one place.
-# Mirrors ~/.config/omarchy/plugins/gumbledore.reminders/bin/rem: lock() +
-# apply() around jq -> mktemp -> mv, single case dispatch below.
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# ///
+"""omaroutines: run unattended Claude Code routines on herdr-core (hc)."""
+import argparse, fcntl, json, os, re, shutil, subprocess, sys, time
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
 
-set -euo pipefail
+S = Path(os.environ.get("OMAROUTINES_STATE_DIR") or Path.home() / ".local/state/omaroutines")
+KEEP_RUNS = 20
+OPEN = ("running", "needs_input")  # runs still being watched
+GONE = dict(terminal=None, worktree_path=None, worktree_branch=None)
+NOTIFY = {"failure": "failed", "needs_input": "needs input", "needs_attention": "needs attention", "skipped": "skipped"}
+TIMEOUT = int(os.environ.get("OMAROUTINES_CMD_TIMEOUT", 60))  # seconds per external command
+ENV = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_SSH_COMMAND": "ssh -oBatchMode=yes"}  # nothing may prompt
+IDLE_SECS = 30  # a done/idle status must hold this long before a run counts as finished
 
-STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omaroutines"
-TASKS="$STATE_DIR/tasks.json"
-RUNS="$STATE_DIR/runs.json"
-LOCK="$STATE_DIR/.lock"
-HERDR_LAUNCH_LOCK="$STATE_DIR/.herdr-launch.lock"
-HERDR_LAUNCH_STAMP="$STATE_DIR/.herdr-launch-stamp"
 
-CLAUDE_BIN="${OMAROUTINES_CLAUDE_BIN:-claude}"
-NOTIFY_BIN="${OMAROUTINES_NOTIFY_BIN:-omarchy-notification-send}"
-BACKLOG_TIMEOUT="${OMAROUTINES_BACKLOG_TIMEOUT:-900}"
-MISS_GRACE="${OMAROUTINES_MISS_GRACE:-120}"     # seconds late before a fire counts as missed
-RESUME_DELAY="${OMAROUTINES_RESUME_DELAY:-60}" # settle time before a missed run starts
-CLAUDE_HOME="${OMAROUTINES_CLAUDE_HOME:-$HOME/.claude}"
-TERMINAL_BIN="${OMAROUTINES_TERMINAL_BIN:-xdg-terminal-exec}"
-DEFAULT_AGENT_BIN="${OMAROUTINES_DEFAULT_AGENT_BIN:-omarchy-default-agent}"
-HERDR_BIN="${OMAROUTINES_HERDR_BIN:-herdr}"
-SYSTEMCTL_BIN="${OMAROUTINES_SYSTEMCTL_BIN:-systemctl}"
-HERDR_UNIT="omaroutines-herdr.service"
-HERDR_START_WAIT="${OMAROUTINES_HERDR_START_WAIT:-20}" # seconds to wait for the socket
-HERDR_QUICK=10                                          # seconds for list/read style calls
-HERDR_MUTATE=180                                        # seconds for create/start/close calls
-HERDR_AGENT_START_MS=120000                             # herdr-side cap on agent readiness
-CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omaroutines"
-SETTINGS="$CONFIG_DIR/settings.json"
-DEFAULTS="$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/../defaults/settings.json"
-HERDR_BIN_WRAP="$(realpath -- "${BASH_SOURCE[0]}")" # re-entry target for hdq/hdm
-RETAIN_RUNS=20
-# omarchy agent kinds we accept (omarchy-agent's list minus crush, which has no
-# headless path and is not a herdr kind). Headless runs claude only.
-AGENT_KINDS="pi omp opencode claude codex grok gemini copilot"
-EXECUTIONS="headless herdr"
-# Claude Code --permission-mode values we will pass through. Anything else is
-# rejected at add/edit and again at run time (settings.json fallback included).
-PERM_MODES="default acceptEdits plan dontAsk bypassPermissions auto"
-# Claude model aliases the panel offers; `--model` accepts any token claude
-# would (alias or full id), see validate_model.
-MODEL_CHOICES="sonnet opus fable haiku"
-GLYPH="󰃰"
+def now():
+    v = os.environ.get("OMAROUTINES_NOW")
+    return int(datetime.fromisoformat(v).timestamp()) if v else int(time.time())
 
-mkdir -p "$STATE_DIR"
 
-LIB="$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/../lib"
-source "$LIB/core.sh"
-source "$LIB/herdr.sh"
-source "$LIB/commands.sh"
-source "$LIB/run.sh"
-source "$LIB/prune.sh"
+def sh(*cmd, cwd=None, t=TIMEOUT):
+    try:
+        return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=t, env=ENV)
+    except subprocess.TimeoutExpired:  # a hung command counts as a failed one
+        return subprocess.CompletedProcess(cmd, 124, "", f"timed out after {t}s")
 
-usage() {
-  cat <<'EOF'
-Usage:
-  omaroutines add <name> --prompt <text> --cwd <dir> [--schedule <expr>|manual]
-                          [--permission-mode <mode>] [--worktree true|false]
-                          [--agent <kind>] [--execution headless|herdr] [--herdr-timeout <min>]
-                          [--settings <json|file>] [--model <alias|id>]
-  omaroutines edit <name> [--prompt ...] [--cwd ...] [--schedule ...]
-                          [--permission-mode <mode>|none] [--worktree true|false]
-                          [--agent <kind>|none] [--execution ...|none] [--herdr-timeout <min>|none]
-                          [--settings <json|file>|none] [--model <alias|id>|none]
-  omaroutines settings [get <key> | set <key> <value>]
-                                       show / read / write settings.json
-  omaroutines list [--json]           list tasks
-  omaroutines rm <name>               remove a task
-  omaroutines enable <name>           re-enable a disabled task
-  omaroutines disable <name>          disable without deleting
-  omaroutines trigger <name>          run now
-  omaroutines sweep                   fire due tasks (called by the timer)
-  omaroutines backlog run|skip <name> resolve a pending backlog notification
-  omaroutines dismiss <name>          clear a task's failed / needs-input last run
-  omaroutines dismiss --missed        acknowledge every task's missed latest run
-  omaroutines log <name> [--json]     show a task's run history
-  omaroutines resume <run-id> [--terminal]
-                                       resume a past headless run's Claude session
-                                       (--terminal: in a new terminal window)
-  omaroutines attach <run-id> [--terminal]
-                                       attach to a herdr run's pane
-  omaroutines prune                   remove kept worktrees whose branch is merged
-  omaroutines show-overlay            open the task panel
 
-Default --schedule is "manual" (never fires on its own). Schedule expressions
-are systemd calendar specs, validated via `systemd-analyze calendar`.
-Agent kind resolves task --agent -> settings agent -> `omarchy default agent`;
-execution resolves task --execution -> settings execution (default headless,
-claude only). Model resolves task --model -> settings model -> the agent's own
-default; passed as --model to claude, pi, codex, gemini (settings default:
-claude only).
-EOF
-}
+def hc(*a, t=TIMEOUT):
+    return sh("hc", *a, t=t)
 
-case ${1:-} in
-add)
-  shift
-  cmd_add "$@"
-  ;;
-edit)
-  shift
-  cmd_edit "$@"
-  ;;
-list | ls)
-  shift || true
-  cmd_list "${1:-}"
-  ;;
-rm | remove)
-  shift
-  cmd_rm "$@"
-  ;;
-enable)
-  shift
-  cmd_enable "$@"
-  ;;
-disable)
-  shift
-  cmd_disable "$@"
-  ;;
-trigger)
-  shift
-  cmd_trigger "$@"
-  ;;
-run)
-  # internal: one run as a transient systemd unit (see launch_run)
-  shift
-  run_task "$1" "$2" >/dev/null
-  ;;
-_herdr)
-  # internal: herdr re-entered through `timeout` (see hdq/hdm)
-  shift
-  hd_exec "$@"
-  ;;
-sweep)
-  cmd_sweep
-  ;;
-backlog)
-  shift
-  cmd_backlog "$@"
-  ;;
-dismiss)
-  shift
-  cmd_dismiss "$@"
-  ;;
-log)
-  shift
-  cmd_log "$@"
-  ;;
-resume)
-  shift
-  cmd_resume "$@"
-  ;;
-attach)
-  shift
-  cmd_attach "$@"
-  ;;
-prune)
-  cmd_prune
-  ;;
-settings)
-  shift
-  cmd_settings "$@"
-  ;;
-show-overlay)
-  cmd_show_overlay
-  ;;
--h | --help | help)
-  usage
-  ;;
-*)
-  usage
-  exit 1
-  ;;
-esac
+
+def tget(name):
+    """(exit code, info) for hc get; exit 3 means the terminal does not exist."""
+    g = hc("get", name, "--json")
+    try:
+        return g.returncode, json.loads(g.stdout)
+    except ValueError:
+        return g.returncode or 1, {}
+
+
+def git(d, *a):
+    return sh("git", "-C", str(d), *a)
+
+
+# ---- state: tasks.json (hand-edited) and runs.json, guarded by a lock file ----
+@contextmanager
+def sweeping(block=False):
+    """Process-wide lock so a sweep and a trigger --wait never settle the same run at once."""
+    S.mkdir(parents=True, exist_ok=True)
+    with open(S / ".sweep.lock", "w") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | (0 if block else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
+@contextmanager
+def locked():
+    S.mkdir(parents=True, exist_ok=True)
+    with open(S / ".lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def jload(p, default):
+    return json.loads(p.read_text()) if p.exists() else default
+
+
+def jsave(p, d):
+    t = p.with_name(p.name + ".tmp")
+    t.write_text(json.dumps(d, indent=2) + "\n")
+    t.replace(p)
+
+
+def load_tasks(write=False):
+    """Read-only callers get the file as is; only write=True commands migrate it."""
+    p = S / "tasks.json"
+    d = jload(p, {"version": 2, "tasks": []})
+    if write and d.get("version", 1) < 2:  # one-time migration to the trimmed schema
+        with locked():
+            (S / "tasks.json.pre-hc").write_text(p.read_text())
+            keys = "name prompt cwd schedule model worktree enabled settings next_due".split()
+            d["tasks"] = [{**{k: t[k] for k in keys if k in t}, "timeout": t.get("herdr_timeout") or 60}
+                          for t in d["tasks"]]
+            d["version"] = 2
+            jsave(p, d)
+    return d["tasks"]
+
+
+def set_task(name, **f):
+    p = S / "tasks.json"
+    with locked():
+        d = jload(p, {})
+        next(t for t in d["tasks"] if t["name"] == name).update(f)
+        jsave(p, d)
+
+
+def set_sched(name, **f):
+    """Scheduler state (next_due, missed_seen) lives apart from the hand-edited tasks.json."""
+    with locked():
+        d = jload(S / "schedule.json", {})
+        d.setdefault(name, {}).update(f)
+        jsave(S / "schedule.json", d)
+
+
+def next_after(spec, base):
+    """Epoch of the first occurrence of a systemd calendar spec after base, or None."""
+    out = sh("systemd-analyze", "calendar", "--iterations=1", f"--base-time=@{base}", spec).stdout
+    m = re.search(r"Next elapse: (.+)", out)
+    return int(sh("date", "-d", m[1], "+%s").stdout) if m else None
+
+
+def retain(runs, task):
+    mine = [r for r in runs["runs"] if r["task"] == task]
+    # old-shape records have no "terminal" key and are never held
+    kept = [r for r in mine if r.get("terminal") or ("terminal" in r and r.get("worktree_path"))]
+    rest = sorted((r for r in mine if r not in kept), key=lambda r: r["id"])[-KEEP_RUNS:]
+    runs["runs"] = sorted([r for r in runs["runs"] if r["task"] != task] + kept + rest, key=lambda r: r["id"])
+    live = {str(r["id"]) for r in runs["runs"]}
+    for f in (S / "logs").glob("*.out"):
+        if f.stem not in live:
+            f.unlink()
+
+
+def new_run(task, trigger, base=None):
+    """Record a run; with a base commit it also names its worktree/branch, before they exist."""
+    with locked():
+        runs = jload(S / "runs.json", {"version": 1, "nextRunId": 1, "runs": []})
+        rid = max([runs["nextRunId"]] + [r["id"] + 1 for r in runs["runs"]])
+        t = now()
+        run = {"id": rid, "task": task["name"], "trigger": trigger, "start": t, "end": None,
+               "status": "running", "reason": None, "cwd": task["cwd"], "worktree_path": None,
+               "worktree_branch": None, "base_commit": None, "terminal": f"omr-{rid}",
+               "deadline": t + task.get("timeout", 60) * 60}
+        if base:
+            leaf = f"{task['name']}-{datetime.fromtimestamp(t).strftime('%Y%m%d-%H%M%S')}-{rid}"
+            run.update(worktree_path=f"{task['cwd']}/.worktrees/{leaf}", worktree_branch=f"omaroutines/{leaf}",
+                       base_commit=base)
+        runs["nextRunId"] = rid + 1
+        runs["runs"].append(run)
+        jsave(S / "runs.json", runs)
+        return run
+
+
+def patch(run, **f):
+    """Update a run under the lock; also settles run['end'] when it leaves an open status."""
+    if f.get("status") and f["status"] not in OPEN:
+        f.setdefault("end", now())
+    with locked():
+        runs = jload(S / "runs.json", {"runs": []})
+        cur = next(r for r in runs["runs"] if r["id"] == run["id"])
+        if f.get("status", cur["status"]) != cur["status"]:
+            f["notified"] = False  # a new status earns a new notification
+        cur.update(f)
+        if cur["end"]:
+            retain(runs, cur["task"])
+        jsave(S / "runs.json", runs)
+    run.update(f)
+    return run
+
+
+# ---- runner ----
+def launch(task, trigger):
+    """Create worktree+branch, record the run, then start Claude in a labeled hc terminal."""
+    base = None
+    if task.get("worktree"):
+        b = git(task["cwd"], "rev-parse", "HEAD")
+        if b.returncode:
+            return patch(new_run(task, trigger), status="failure", reason="worktree: " + b.stderr.strip())
+        base = b.stdout.strip()
+    run = new_run(task, trigger, base)  # names are on record before git creates anything
+    rid, wd = run["id"], run["worktree_path"] or task["cwd"]
+    if base:
+        add = git(task["cwd"], "worktree", "add", "-b", run["worktree_branch"], wd)
+        if add.returncode:
+            return patch(run, status="failure", reason="worktree: " + add.stderr.strip())
+    claude = ["claude", "--permission-mode", "auto"]
+    if task.get("model"):
+        claude += ["--model", task["model"]]
+    if task.get("settings"):
+        claude += ["--settings", task["settings"]]
+    r = hc("run", "--json", "--bg", "--keep", "--no-parent", "--name", run["terminal"], "--cwd", wd,
+           "--label", "herdr.space=routines", "--label", f"herdr.tab={rid}",
+           "--label", f"routine={task['name']}", "--label", f"run={rid}",
+           "--", *claude, task["prompt"])
+    if r.returncode:
+        return patch(run, status="failure", reason="hc run: " + r.stderr.strip())
+    return run
+
+
+def unsaved(run):
+    """True when work exists nowhere else: a dirty worktree, or a branch tip that is neither the base
+    commit nor on origin. The branch is checked even when the folder is gone; unknown counts as unsaved."""
+    wt, br = run.get("worktree_path"), run.get("worktree_branch")
+    if wt and Path(wt).is_dir():
+        s = git(wt, "status", "--porcelain")
+        if s.returncode or s.stdout.strip():
+            return True
+    if not br:
+        return False
+    tip = git(run["cwd"], "rev-parse", "--verify", "-q", f"refs/heads/{br}")
+    if tip.returncode:
+        return tip.returncode != 1  # 1 = no such branch; anything else (a timeout) is unknown
+    tip = tip.stdout.strip()
+    # shortcut: remote check assumes a same-named branch on origin, upgrade if agents push elsewhere
+    remote = git(run["cwd"], "ls-remote", "origin", f"refs/heads/{br}")
+    return tip != run["base_commit"] and (remote.returncode != 0 or remote.stdout.split()[:1] != [tip])
+
+
+def save_log(run):
+    t = hc("read", run["terminal"], "--lines", "100000")
+    if t.returncode == 0:
+        (S / "logs").mkdir(parents=True, exist_ok=True)
+        (S / "logs" / f"{run['id']}.out").write_text("\n".join(l.rstrip() for l in t.stdout.splitlines()).rstrip() + "\n")
+    return t.returncode == 0
+
+
+def cleanup(run):
+    """Remove terminal (once it has stopped) and worktree/branch; returns the run fields left over."""
+    left = dict(GONE)
+    if term := run.get("terminal"):
+        hc("kill", term)
+        for _ in range(10):  # rm of a live terminal fails
+            rc, t = tget(term)
+            if rc == 3 or t.get("state") == "finished":
+                break
+            time.sleep(1)
+        if hc("rm", term).returncode and tget(term)[0] != 3:
+            left["terminal"] = term  # keep the name so a later dismiss can retry
+    if run.get("worktree_path"):  # a path or branch that never got created just fails quietly
+        git(run["cwd"], "worktree", "remove", "--force", run["worktree_path"])
+        git(run["cwd"], "branch", "-D", run["worktree_branch"])
+    return left
+
+
+def finish_ok(run):
+    """Success: clean up if nothing is left only in the worktree, else mark needs_attention."""
+    if unsaved(run):
+        return patch(run, status="needs_attention", reason="unpushed or uncommitted work")
+    if not save_log(run):
+        return patch(run, status="needs_attention", reason="transcript read failed")
+    pr = None
+    if run.get("worktree_path"):  # look the PR up while the branch still exists
+        g = sh("gh", "pr", "view", run["worktree_branch"], "--json", "url", "--jq", ".url", cwd=run["worktree_path"])
+        pr = (g.stdout.strip() or None) if g.returncode == 0 else None
+    patch(run, status="success", pr_url=pr)  # recorded first: a crash mid-cleanup leaves a run dismiss can finish
+    return patch(run, **cleanup(run))
+
+
+def settle(run):
+    """One-shot, idempotent: inspect the terminal and record/finalize the outcome."""
+    if run["status"] not in OPEN or "deadline" not in run or run.get("dismissed"):  # old-shape: never touched
+        return run
+    rc, t = tget(run["terminal"])
+    if rc == 3:
+        return patch(run, status="failure", reason="terminal gone")
+    if rc:  # any other hc error: leave the run for the next sweep
+        return run
+    st = (t.get("status") or {}).get("state")
+    if t["state"] == "finished":
+        return patch(run, status="failure", reason=f"exited ({t.get('exit_code')})")
+    if st == "error":
+        return patch(run, status="failure", reason="agent error")
+    if st == "blocked":
+        return patch(run, status="needs_input") if run["status"] != "needs_input" else run
+    # turn 0 is the launch race; a momentary idle mid-run must not finalize (finishing kills the terminal)
+    idle = st in ("done", "idle") and t.get("turn", 0) >= 1
+    ms = t.get("status_ms")
+    if idle and ms and now() - ms / 1000 >= IDLE_SECS:
+        return finish_ok(run)
+    if run["status"] != "running":  # answered after a block: restart the clock
+        b = run.get("budget") or run["deadline"] - run["start"]
+        return patch(run, status="running", budget=b, deadline=now() + b)
+    if now() > run["deadline"]:
+        patch(run, status="failure", reason="timeout")
+        hc("interrupt", run["terminal"])  # stop the agent, keep its tab
+    return run
+
+
+def find_run(rid):
+    return next(r for r in jload(S / "runs.json", {"runs": []})["runs"] if r["id"] == rid)
+
+
+def report(run):
+    print(run["id"], run["status"], run["reason"] or "")
+    return 0 if run["status"] in ("running", "success") else 1
+
+
+def notify_pending():
+    """Notify once per run that needs Kevin; click focuses its terminal in herdr-app."""
+    exe = shutil.which("omarchy-notification-send")
+    for r in jload(S / "runs.json", {"runs": []})["runs"]:
+        if "terminal" not in r or r["status"] not in NOTIFY or r.get("dismissed") or r.get("notified"):
+            continue
+        if exe:
+            cmd = [exe, "-u", "critical" if r["status"] == "needs_input" else "normal",
+                   f"Omaroutines: {r['task']} {NOTIFY[r['status']]}",
+                   f"Run #{r['id']} ({r['trigger']}): {r['reason'] or NOTIFY[r['status']]}"]
+            if r.get("terminal"):
+                cmd += ["--exec", "herdr-app", "do", "agent.focus", "--terminal", r["terminal"]]
+            sh(*cmd)
+        patch(r, notified=True)
+
+
+def trigger(a):
+    task = next((t for t in load_tasks(True) if t["name"] == a.task), None)
+    if not task:
+        sys.exit(f"omaroutines: no task {a.task!r}")
+    run = launch(task, "manual")
+    while a.wait and run["status"] == "running" and now() < run["deadline"] + 60:  # bounded if hc keeps erroring
+        hc("wait", run["terminal"], "--timeout", str(min(60, max(1, run["deadline"] - now()))), t=TIMEOUT + 60)
+        time.sleep(1)
+        with sweeping(block=True):
+            run = settle(find_run(run["id"]))
+    with sweeping(block=True):
+        notify_pending()
+    return report(run)
+
+
+def sweep(a):
+    """Settle every open run, then start due tasks (scheduled, or missed while asleep)."""
+    with sweeping() as ok:
+        if not ok:
+            return 0
+        for r in jload(S / "runs.json", {"runs": []})["runs"]:
+            settle(r)
+        t, sc = now(), jload(S / "schedule.json", {})
+        for task in load_tasks(True):
+            if not task.get("enabled", True) or task["schedule"] == "manual":
+                continue
+            name, s = task["name"], sc.get(task["name"], {})
+            nd = s.get("next_due", task.get("next_due"))  # tasks.json value seeds first use
+            if nd is None:  # first sight: schedule from now, never fire immediately
+                set_sched(name, next_due=next_after(task["schedule"], t))
+                continue
+            if t < nd:
+                continue
+            late = t - nd
+            if late <= 90:
+                trig = "scheduled"
+            elif late >= 86400:
+                set_sched(name, next_due=next_after(task["schedule"], t), missed_seen=None)
+                patch(new_run(task, "missed"), status="skipped", reason="missed by more than 24 h", terminal=None)
+                continue
+            else:  # asleep or off: fire once, 60 s after the first sweep that saw the miss
+                seen = s.get("missed_seen")
+                if seen is None:
+                    set_sched(name, missed_seen=t)
+                if seen is None or t - seen < 60:
+                    continue
+                trig = "missed"
+            set_sched(name, next_due=next_after(task["schedule"], t), missed_seen=None)
+            launch(task, trig)
+        notify_pending()
+    return 0
+
+
+def dismiss(a):
+    run = find_run(a.run)
+    if "terminal" not in run:
+        sys.exit(f"omaroutines: run {a.run} predates this runner; nothing to dismiss")
+    if run["status"] == "running" and not a.force:
+        sys.exit(f"omaroutines: run {a.run} is still running; use --force")
+    if unsaved(run) and not a.force:
+        sys.exit(f"omaroutines: {run['worktree_path']} has unpushed or uncommitted work; use --force")
+    if run.get("terminal") and tget(run["terminal"])[0] != 3 and not save_log(run) and not a.force:
+        sys.exit(f"omaroutines: could not save the transcript of run {a.run}; use --force")
+    f = dict(cleanup(run), dismissed=True, end=run["end"] or now())
+    if run["status"] in OPEN:
+        f.update(status="failure", reason="dismissed while open")
+    patch(run, **f)
+    return 0
+
+
+def set_enabled(a):
+    task = next((t for t in load_tasks(True) if t["name"] == a.task), None)
+    if not task:
+        sys.exit(f"omaroutines: no task {a.task!r}")
+    f = {"missed_seen": None}
+    if a.cmd == "enable" and task["schedule"] != "manual":  # a stale next_due would read as a missed run
+        f["next_due"] = next_after(task["schedule"], now())
+    set_task(a.task, enabled=a.cmd == "enable")
+    set_sched(a.task, **f)
+    return 0
+
+
+def all_runs():
+    return sorted(jload(S / "runs.json", {"runs": []})["runs"], key=lambda r: r["id"], reverse=True)
+
+
+def list_tasks(a):
+    runs, sc = all_runs(), jload(S / "schedule.json", {})
+    out = []
+    for t in load_tasks():
+        last = next((r for r in runs if r["task"] == t["name"]), None)
+        out.append({"name": t["name"], "schedule": t["schedule"], "next_due": sc.get(t["name"], {}).get("next_due", t.get("next_due")),
+                    "enabled": t.get("enabled", True), "model": t.get("model"), "cwd": t["cwd"],
+                    "last": last and {k: last.get(k) for k in ("id", "status", "end")}})
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def list_runs(a):
+    def row(r):
+        log = S / "logs" / f"{r['id']}.out"
+        return {"id": r["id"], "task": r["task"], "trigger": r.get("trigger"), "status": r["status"],
+                "reason": r.get("reason"), "start": r.get("start"), "end": r.get("end"),
+                "duration_s": r["end"] - r["start"] if r.get("end") and r.get("start") else None,
+                "terminal": r.get("terminal"), "worktree_path": r.get("worktree_path"), "pr_url": r.get("pr_url"),
+                "log": str(log) if log.exists() else None, "dismissed": bool(r.get("dismissed"))}
+    print(json.dumps([row(r) for r in all_runs()[:a.limit]], indent=2))
+    return 0
+
+
+def show_log(a):
+    run, log = find_run(a.run), S / "logs" / f"{a.run}.out"
+    if log.exists():
+        sys.stdout.write(log.read_text())
+        return 0
+    t = hc("read", run["terminal"], "--lines", "100000") if run.get("terminal") else None
+    if not t or t.returncode:
+        sys.exit(f"omaroutines: no transcript for run {a.run}")
+    sys.stdout.write(t.stdout)
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(prog="omaroutines")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def cmd(name, fn, help, *args):
+        c = sub.add_parser(name, help=help)
+        c.set_defaults(fn=fn)
+        for flag, kw in args:
+            c.add_argument(flag, **kw)
+
+    cmd("trigger", trigger, "run one task now", ("task", {}), ("--wait", dict(action="store_true", help="block until the run settles")))
+    cmd("sweep", sweep, "settle open runs, start due tasks (the timer calls this)")
+    cmd("settle", lambda a: report(settle(find_run(a.run))), "settle one run", ("run", dict(type=int)))
+    cmd("enable", set_enabled, "enable a task", ("task", {}))
+    cmd("disable", set_enabled, "disable a task", ("task", {}))
+    cmd("dismiss", dismiss, "clear a run: save transcript, remove terminal/worktree/branch", ("run", dict(type=int)),
+        ("--force", dict(action="store_true", help="even if work is unpushed or the run is open")))
+    cmd("list", list_tasks, "tasks as JSON", ("--json", dict(action="store_true")))
+    cmd("runs", list_runs, "recent runs as JSON, newest first", ("--json", dict(action="store_true")),
+        ("--limit", dict(type=int, default=20)))
+    cmd("log", show_log, "print a run's transcript", ("run", dict(type=int)))
+    a = p.parse_args()
+    if a.cmd in ("settle", "dismiss"):
+        with sweeping(block=True):
+            sys.exit(a.fn(a))
+    sys.exit(a.fn(a))
+
+
+if __name__ == "__main__":
+    main()
