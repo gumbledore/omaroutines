@@ -15,7 +15,7 @@ GONE = dict(terminal=None, worktree_path=None, worktree_branch=None)
 NOTIFY = {"failure": "failed", "needs_input": "needs input", "needs_attention": "needs attention", "skipped": "skipped"}
 TIMEOUT = int(os.environ.get("OMAROUTINES_CMD_TIMEOUT", 60))  # seconds per external command
 ENV = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_SSH_COMMAND": "ssh -oBatchMode=yes"}  # nothing may prompt
-IDLE_SECS = 30  # a done/idle status must hold this long before a run counts as finished
+IDLE_SECS = 30  # a done/idle or blocked status must hold this long before the run changes state
 
 
 def now():
@@ -268,12 +268,13 @@ def settle(run):
         return patch(run, status="failure", reason=f"exited ({t.get('exit_code')})")
     if st == "error":
         return patch(run, status="failure", reason="agent error")
-    if st == "blocked":
-        return patch(run, status="needs_input") if run["status"] != "needs_input" else run
+    ms = t.get("status_ms")
+    held = not ms or now() - ms / 1000 >= IDLE_SECS
+    if st == "blocked":  # a prompt that clears by itself within IDLE_SECS is not worth a notification
+        return patch(run, status="needs_input") if held and run["status"] != "needs_input" else run
     # turn 0 is the launch race; a momentary idle mid-run must not finalize (finishing kills the terminal)
     idle = st in ("done", "idle") and t.get("turn", 0) >= 1
-    ms = t.get("status_ms")
-    if idle and ms and now() - ms / 1000 >= IDLE_SECS:
+    if idle and ms and held:
         return finish_ok(run)
     if run["status"] != "running":  # answered after a block: restart the clock
         b = run.get("budget") or run["deadline"] - run["start"]
