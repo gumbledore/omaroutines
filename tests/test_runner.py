@@ -114,6 +114,7 @@ def test_status_mapping(env):
     assert settled(env, status=None, turn=0)["status"] == "running"  # launch race
     assert settled(env, status="idle", turn=0)["status"] == "running"
     assert settled(env, status="working")["status"] == "running"
+    assert settled(env, status="blocked", age=5)["status"] == "running"  # a prompt that may clear by itself
     r = settled(env, status="blocked")
     assert r["status"] == "needs_input" and r["end"] is None
     assert settled(env, status="working")["status"] == "running"
