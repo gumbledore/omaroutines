@@ -23,6 +23,7 @@ Needs `uv`, `git`, `systemd-analyze`, `hc`, `claude`; `gh` (PR links) and
       "timeout": 60, "settings": "/path/or/json"}]}
 
 `schedule` is a systemd calendar spec or `manual`. `timeout` is minutes (default 60).
+`"keep": true` holds a successful run open for review (see below).
 The sweep maintains `next_due` (epoch seconds) and `missed_seen` on each task. Tell the
 agent in the prompt to commit on the current branch, push it and open the PR from it.
 
@@ -46,6 +47,8 @@ sweep (under a non-blocking lock) settles each open run, then starts due tasks.
   30 s (`status_ms`); then, if the tree is clean and HEAD is on the remote (or nothing
   changed), the transcript is saved and the terminal, worktree and local branch are
   removed (`success`). Otherwise the run is `needs_attention` and everything is kept.
+  A task with `"keep": true` skips that removal: the run is `success`, sends one
+  "ready for review" notification and keeps its terminal (and worktree) until `dismiss`.
 - `blocked` is `needs_input`; exit, error, a vanished terminal or the timeout is
   `failure`. These keep terminal, worktree and branch until `dismiss`.
 - A task more than 90 s past `next_due` was missed: under 24 h late it fires once as

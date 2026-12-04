@@ -13,6 +13,7 @@ KEEP_RUNS = 20
 OPEN = ("running", "needs_input")  # runs still being watched
 GONE = dict(terminal=None, worktree_path=None, worktree_branch=None)
 NOTIFY = {"failure": "failed", "needs_input": "needs input", "needs_attention": "needs attention", "skipped": "skipped"}
+KEPT = "ready for review"  # a successful run of a task with "keep": true
 TIMEOUT = int(os.environ.get("OMAROUTINES_CMD_TIMEOUT", 60))  # seconds per external command
 ENV = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_SSH_COMMAND": "ssh -oBatchMode=yes"}  # nothing may prompt
 IDLE_SECS = 30  # a done/idle or blocked status must hold this long before the run changes state
@@ -138,7 +139,7 @@ def new_run(task, trigger, base=None):
         run = {"id": rid, "task": task["name"], "trigger": trigger, "start": t, "end": None,
                "status": "running", "reason": None, "cwd": task["cwd"], "worktree_path": None,
                "worktree_branch": None, "base_commit": None, "terminal": f"omr-{rid}",
-               "deadline": t + task.get("timeout", 60) * 60}
+               "deadline": t + task.get("timeout", 60) * 60, "keep": bool(task.get("keep"))}
         if base:
             leaf = f"{task['name']}-{datetime.fromtimestamp(t).strftime('%Y%m%d-%H%M%S')}-{rid}"
             run.update(worktree_path=f"{task['cwd']}/.worktrees/{leaf}", worktree_branch=f"omaroutines/{leaf}",
@@ -251,6 +252,8 @@ def finish_ok(run):
         g = sh("gh", "pr", "view", run["worktree_branch"], "--json", "url", "--jq", ".url", cwd=run["worktree_path"])
         pr = (g.stdout.strip() or None) if g.returncode == 0 else None
     patch(run, status="success", pr_url=pr)  # recorded first: a crash mid-cleanup leaves a run dismiss can finish
+    if run.get("keep"):  # held open for review; dismiss cleans up
+        return run
     return patch(run, **cleanup(run))
 
 
@@ -298,12 +301,13 @@ def notify_pending():
     """Notify once per run that needs Kevin; click focuses its terminal in herdr-app."""
     exe = shutil.which("omarchy-notification-send")
     for r in jload(S / "runs.json", {"runs": []})["runs"]:
-        if "terminal" not in r or r["status"] not in NOTIFY or r.get("dismissed") or r.get("notified"):
+        label = NOTIFY.get(r["status"]) or (KEPT if r["status"] == "success" and r.get("keep") and r.get("terminal") else None)
+        if "terminal" not in r or not label or r.get("dismissed") or r.get("notified"):
             continue
         if exe:
             cmd = [exe, "-u", "critical" if r["status"] == "needs_input" else "normal",
-                   f"Omaroutines: {r['task']} {NOTIFY[r['status']]}",
-                   f"Run #{r['id']} ({r['trigger']}): {r['reason'] or NOTIFY[r['status']]}"]
+                   f"Omaroutines: {r['task']} {label}",
+                   f"Run #{r['id']} ({r['trigger']}): {r['reason'] or label}"]
             if r.get("terminal"):
                 cmd += ["--exec", "herdr-app", "do", "agent.focus", "--terminal", r["terminal"]]
             sh(*cmd)

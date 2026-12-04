@@ -103,6 +103,21 @@ def test_no_worktree_success_cleans_terminal(env):
     assert final["status"] == "success" and [c[0] for c in env.calls() if c[0] in ("kill", "rm")] == ["kill", "rm"]
 
 
+def test_keep_holds_a_successful_run_open_until_dismissed(env):
+    env.tasks(env.task(worktree=False, keep=True))
+    env.hc_get(status="done")
+    (env.stub / "read.txt").write_text("report\n")
+    assert env.run("trigger", "demo", "--wait").returncode == 0
+    run = env.runs()[-1]
+    assert run["status"] == "success" and run["terminal"] == "omr-1" and not env.calls("kill")
+    assert (env.state / "logs" / "1.out").read_text() == "report\n"
+    assert [n[2] for n in env.notifications()] == ["Omaroutines: demo ready for review"]
+    env.run("sweep")
+    assert len(env.notifications()) == 1  # notified once
+    assert env.run("dismiss", "1").returncode == 0
+    assert env.runs()[-1]["terminal"] is None and env.calls("kill")
+
+
 def settled(env, now="2026-12-02T12:00:00", **get):
     env.hc_get(**get)
     env.run("settle", "1", now=now)
