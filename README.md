@@ -1,5 +1,7 @@
 # omaroutines
 
+> **Archived 2026-12-08.** The runner now lives in [gumbledore/dotfiles](https://github.com/gumbledore/dotfiles) (`stow/local/.local/bin/omaroutines`, docs in `docs/omaroutines.md`). This repo is kept for history only.
+
 Runs scheduled, unattended Claude Code routines on [herdr-core](https://github.com/basecamp/herdr)
 (`hc`). A one-minute systemd user timer calls `omaroutines sweep`; each run is a
 labeled `hc` terminal in the Routines space of herdr-app, in its own git worktree.
